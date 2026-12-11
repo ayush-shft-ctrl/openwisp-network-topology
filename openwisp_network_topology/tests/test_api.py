@@ -1,13 +1,16 @@
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import swapper
 from django.contrib.auth.models import Permission
-from django.test import TestCase
-from django.urls import reverse
+from django.test import SimpleTestCase, TestCase
+from django.urls import include, path, resolve, reverse
 from rest_framework.views import APIView
 
+from openwisp_network_topology.api import views as api_views
 from openwisp_network_topology.tasks import handle_update_topology
+from openwisp_network_topology.utils import get_api_urls
 from openwisp_users.tests.utils import TestOrganizationMixin
 from openwisp_utils.tests import AssertNumQueriesSubTestMixin
 
@@ -928,3 +931,84 @@ class TestApi(
         response = self.client.delete(path)
         self.assertEqual(response.status_code, 204)
         self.assertEqual(Link.objects.count(), 0)
+
+
+class TestApiUrls(SimpleTestCase):
+    expected_routes = [
+        ("network_collection", "network-topology/topology/"),
+        ("network_graph", "network-topology/topology/<uuid:pk>/"),
+        ("network_graph_history", "network-topology/topology/<uuid:pk>/history/"),
+        ("receive_topology", "network-topology/topology/<uuid:pk>/receive/"),
+        ("node_list", "network-topology/node/"),
+        ("node_detail", "network-topology/node/<uuid:pk>/"),
+        ("link_list", "network-topology/link/"),
+        ("link_detail", "network-topology/link/<uuid:pk>/"),
+    ]
+
+    def test_get_api_urls_partial_override_and_fallback(self):
+        def custom_network_graph(request, pk):
+            return None
+
+        custom_views = SimpleNamespace(network_graph=custom_network_graph)
+        patterns = get_api_urls(custom_views)
+        self.assertEqual(
+            [(pattern.name, str(pattern.pattern)) for pattern in patterns],
+            self.expected_routes,
+        )
+        callbacks = {pattern.name: pattern.callback for pattern in patterns}
+        for route_name, _ in self.expected_routes:
+            with self.subTest(route_name=route_name):
+                expected = (
+                    custom_network_graph
+                    if route_name == "network_graph"
+                    else getattr(api_views, route_name)
+                )
+                self.assertIs(callbacks[route_name], expected)
+
+    def test_get_api_urls_none_and_empty_module_use_defaults(self):
+        cases = [
+            ("omitted", get_api_urls()),
+            ("none", get_api_urls(None)),
+            ("empty", get_api_urls(SimpleNamespace())),
+        ]
+        for label, patterns in cases:
+            with self.subTest(case=label):
+                callbacks = {pattern.name: pattern.callback for pattern in patterns}
+                for route_name, _ in self.expected_routes:
+                    self.assertIs(callbacks[route_name], getattr(api_views, route_name))
+
+    def test_get_api_urls_preserves_namespace_resolution(self):
+        def custom_network_graph(request, pk):
+            return None
+
+        custom_views = SimpleNamespace(network_graph=custom_network_graph)
+
+        class UrlConf:
+            urlpatterns = [
+                path(
+                    "api/v1/",
+                    include(
+                        (get_api_urls(custom_views), "topology"),
+                        namespace="custom_topology",
+                    ),
+                )
+            ]
+
+        topology_id = uuid4()
+        graph_path = reverse(
+            "custom_topology:network_graph",
+            urlconf=UrlConf,
+            kwargs={"pk": topology_id},
+        )
+        collection_path = reverse(
+            "custom_topology:network_collection",
+            urlconf=UrlConf,
+        )
+        self.assertIs(
+            resolve(graph_path, urlconf=UrlConf).func,
+            custom_network_graph,
+        )
+        self.assertIs(
+            resolve(collection_path, urlconf=UrlConf).func,
+            api_views.network_collection,
+        )
